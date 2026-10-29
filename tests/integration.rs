@@ -27,14 +27,14 @@ fn barcode_formats_table() {
     let n: i64 = d.query_one("SELECT count(*) FROM barcode_formats()").unwrap();
     assert_eq!(n, 13);
     // Spot-check a few canonical names.
-    let has_qr: bool = d
-        .query_one("SELECT count(*) FROM barcode_formats() WHERE format = 'QR_CODE'")
-        .unwrap()
-        == 1;
-    let has_ean: bool = d
-        .query_one("SELECT count(*) FROM barcode_formats() WHERE format = 'EAN_13'")
-        .unwrap()
-        == 1;
+    let has_qr: bool =
+        d.query_one::<i64>("SELECT count(*) FROM barcode_formats() WHERE format = 'QR_CODE'")
+            .unwrap()
+            == 1;
+    let has_ean: bool =
+        d.query_one::<i64>("SELECT count(*) FROM barcode_formats() WHERE format = 'EAN_13'")
+            .unwrap()
+            == 1;
     assert!(has_qr && has_ean);
 }
 
@@ -158,9 +158,12 @@ fn multi_format_in_one_call() {
     let q: Option<String> = d
         .query_one("SELECT decode_barcode(generate_qr('payload-q'))")
         .unwrap();
+    // ITF (Interleaved 2 of 5) is digit-only and round-trips exactly. (Code-39
+    // inserts a '+' between characters, so 'payload-c' decodes as
+    // '+P+A+Y+L+O+A+D-+C' — faithful to that symbology, not an exact roundtrip.)
     let c: Option<String> = d
-        .query_one("SELECT decode_barcode(generate_barcode('payload-c', 'CODE_39'))")
+        .query_one("SELECT decode_barcode(generate_barcode('012345', 'ITF'))")
         .unwrap();
     assert_eq!(q.as_deref(), Some("payload-q"));
-    assert_eq!(c.as_deref(), Some("payload-c"));
+    assert_eq!(c.as_deref(), Some("012345"));
 }

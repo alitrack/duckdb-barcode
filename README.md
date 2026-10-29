@@ -1,62 +1,54 @@
-# duckdb-sourcemap
+# duckdb-barcode
 
-JavaScript **Source Map v3** decoding and minified-position resolution, in SQL.
-Turn a bundled/minified bundle's `.map` file into a queryable table of
-generated→source positions, so "this stack trace frame points at source line N
-of file X, function Y" is a single `SELECT`.
+**Barcode / QR-code decode and generation, in SQL.** Point it at an image BLOB
+to read the symbol and its payload, or hand it text to produce a scannable PNG
+— all round-trippable in one query: `decode_barcode(generate_qr('hi'))` = `'hi'`.
 
 Built as a DuckDB **loadable extension** (C extension API, `quack-rs` binding
-layer). All the hard work — Base64-VLQ decoding, the `mappings` grammar,
-*index* maps (`sections`), and inline vs. `sourcesContent` — is delegated to the
-Mozilla [`sourcemap`](https://crates.io/crates/sourcemap) crate (BSD-3). This
-extension only projects its results into DuckDB rows and structs.
+layer). Decoding and encoding use **`rxing` 0.9.3** (a pure-Rust ZXing port —
+QR, Aztec, Data Matrix, PDF417, EAN/UPC, Code-128/39/93, ITF, Codabar, …);
+image containers (PNG/JPEG/GIF/BMP/WebP) are read/written by the **`image`**
+crate. Untrusted image bytes are guarded against image bombs (dimension + pixel
+caps checked at the header stage, before any pixels are allocated), and decode
+failures surface as `NULL`, never a crash.
 
-Migrated from [Query-farm/vgi-sourcemap](https://github.com/Query-farm/vgi-sourcemap).
+Migrated from [Query-farm/vgi-barcode](https://github.com/Query-farm/vgi-barcode).
 
 ## Functions
 
-The `map` argument of every function is a **VARCHAR** that is either a
-filesystem path to a `.map` file **or** an inline Source Map v3 JSON document
-(decided by a `looks_like_json` heuristic — a `{` / `[` that isn't a known
-prefix is treated as inline JSON).
-
 | Function | Returns | Description |
 |---|---|---|
-| `lookup(map, gen_line, gen_col)` | `STRUCT(source VARCHAR, src_line BIGINT, src_col BIGINT, name VARCHAR)` | Resolve one generated (minified) position to its original source location + symbol name. Out-of-range positions clamp to the nearest mapping; `NULL` map → `NULL`. |
-| `source_content(map, src_id)` | `VARCHAR` | The original source text for the `src_id`-th source (from `sourcesContent`); `NULL` if not embedded or `src_id` out of range. |
-| `tokens(map)` | table: `gen_line, gen_col, src_id, src_line, src_col, name` | Every mapping segment, one row each (the full decode of `mappings`). |
-| `sources(map)` | table: `src_id, source, has_content` | One row per original source. |
-| `meta(map)` | table: `version, file, source_root, n_sources, n_names, n_mappings` | A single row describing the map. |
+| `decode_barcode(image BLOB)` | `VARCHAR` | Decoded payload of the **first** barcode/QR found. `NULL` if the blob is not a decodable image or has no symbol. |
+| `barcode_format(image BLOB)` | `VARCHAR` | Canonical ZXing name of the first symbol (`QR_CODE`, `EAN_13`, `CODE_128`, …). `NULL` as above. |
+| `generate_qr(text[, size_px])` | `BLOB` (PNG) | Encode `text` as a square QR-code PNG. `size_px` defaults to 256, must be ≤ 4096 (else a SQL error). |
+| `generate_barcode(text, format[, size_px])` | `BLOB` (PNG) | Encode `text` in `format` (`EAN_13`, `CODE_128`, …). 2D symbologies → square, 1D → wide. Unknown format / bad payload → SQL error. |
+| `decode_barcodes(image BLOB)` | table: `seq, format, text` | **Every** barcode found in the image (multi-detect). `NULL`/undecodable blob → zero rows. |
+| `barcode_formats()` | table: `format` | The 13 canonical symbologies advertised as decodable/generatable. |
 
-> `lookup_all` (the table-in-out variant that resolves a whole table of frames
-> at once) is intentionally not ported — it is sugar over the `lookup` scalar,
-> which you can call per-row in SQL. BLOB-typed `map` input is likewise deferred;
-> pass a path or inline JSON instead.
+`size_px` / `format` are **constant** arguments (bind-time). The `image` BLOB in
+the table function is likewise a constant (DuckDB table functions take constant
+arguments, not row columns) — for per-row images use the `decode_barcode`
+scalar in a `SELECT` over your table.
 
 ## Examples
 
 ```sql
--- One decoded map, three ways to look at it:
-SELECT * FROM meta('/dist/app.min.js.map');
-SELECT * FROM sources('/dist/app.min.js.map');
-SELECT gen_line, gen_col, source, src_line, src_col, name
-       FROM tokens('/dist/app.min.js.map');
+-- Round-trip: text -> QR PNG -> text.
+SELECT decode_barcode(generate_qr('https://example.com')) AS back;
 
--- Resolve a stack-trace frame (generated line/col):
-SELECT lookup('/dist/app.min.js.map', 1, 4287) AS r;
--- { 'source': 'src/components/App.tsx', 'src_line': 118, 'src_col': 9, 'name': 'render' }
+-- Read the payload + symbology of a scanned image stored in a table:
+SELECT id, decode_barcode(img) AS payload, barcode_format(img) AS symbology
+FROM scanned_images;
 
--- Walk back to the original source text:
-SELECT source_content('/dist/app.min.js.map', 0) AS head;
+-- Every code in one image (e.g. a shelf photo with several barcodes):
+SELECT seq, format, text FROM decode_barcodes(scan_blob);
 
--- Inline maps, no file on disk:
-SELECT * FROM meta('{"version":3,"file":"a.js","sources":["a.js"],"mappings":"AAAA"}');
+-- Generate a store label:
+COPY (SELECT generate_barcode('5901234123457', 'EAN_13') AS png)
+     TO 'label.png' (FORMAT BINARY);
 
--- Join decoded frames with an error log:
-SELECT e.ts, l.r -> 'source' AS file, l.r -> 'src_line' AS line, l.r -> 'name' AS fn
-FROM errors e
-JOIN LATERAL (SELECT lookup('/dist/app.min.js.map', e.gline, e.gcol) AS r) l
-ON true;
+-- Discover supported symbologies:
+SELECT * FROM barcode_formats();
 ```
 
 ## Build
@@ -67,9 +59,9 @@ make test       # builds, stamps, and runs the SQL-level integration suite
 ```
 
 `make test` runs `tests/integration.rs` — 10 SQL tests that LOAD the built
-`.duckdb_extension` into a real (bundled) in-memory DuckDB and exercise every
-function against inline v3 maps (simple, index/`sections`, empty, named,
-out-of-range, NULL, and malformed-map error cases).
+`.duckdb_extension` into a real (bundled) in-memory DuckDB and assert the
+encode→decode roundtrips (QR, EAN-13, Code-128, sized QR), the format table,
+NULL/garbage handling, and the error paths (unknown format, oversize).
 
 ## CI
 
@@ -77,6 +69,16 @@ out-of-range, NULL, and malformed-map error cases).
 submodule) to build and sign for `linux_amd64`, `linux_arm64`, `osx_arm64`, and
 `windows_amd64`.
 
+## Notes & limits
+
+- Decoded images: ≤ 20 000 px per side and ≤ 100 M pixels total, else rejected
+  before decoding (hostile "image bomb" protection).
+- Generated images: `size_px` in `1..=4096`, else a SQL error.
+- `NULL` text → `NULL` output; an encode failure (bad payload for the symbology,
+  unknown format, oversize) is a clean SQL error that aborts the query.
+- `panic = "unwind"`: a Rust panic becomes a DuckDB error, never a host abort.
+
 ## License
 
-MIT (extension); engine code adapted from Mozilla `sourcemap` (BSD-3).
+MIT (extension); engine code adapted from Query-farm `vgi-barcode` (MIT) on
+top of `rxing` (Apache-2.0) and `image` (MIT/Apache-2.0).
